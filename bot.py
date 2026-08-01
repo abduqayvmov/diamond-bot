@@ -3,11 +3,16 @@ import json
 import logging
 import os
 
-from aiogram import Bot, Dispatcher, Router
+from aiogram import Bot, Dispatcher, Router, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
-from aiogram.types import Message
+from aiogram.filters import Command
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
 from aiohttp import web
 
 logging.basicConfig(level=logging.INFO)
@@ -18,6 +23,10 @@ BALANCE_FILE = "balances.json"
 START_BALANCE = 1000  # yangi foydalanuvchiga beriladigan boshlang'ich olmos
 
 router = Router()
+
+# Faol "berish" (giveaway) xabarlarini xotirada saqlash uchun:
+# key: message_id (str) -> {"amount": int, "sender_id": int, "claimed": set(user_id)}
+active_giveaways: dict[str, dict] = {}
 
 
 # ---------- Balans bilan ishlash ----------
@@ -53,31 +62,16 @@ def set_balance(user_id: int, amount: int) -> None:
     save_balances(balances)
 
 
-# ---------- Buyruqlar ----------
-
-@router.message(CommandStart())
-async def start_handler(message: Message):
-    balance = get_balance(message.from_user.id)
-    await message.answer(
-        f"👋 Xush kelibsiz!\n"
-        f"💎 Sizning balansingiz: {balance}\n\n"
-        f"Birovga olmos xayriya qilish uchun, uning xabariga reply qilib:\n"
-        f"<code>/give miqdor</code> deb yozing."
-    )
+def add_balance(user_id: int, amount: int) -> int:
+    new_balance = get_balance(user_id) + amount
+    set_balance(user_id, new_balance)
+    return new_balance
 
 
-@router.message(Command("balance"))
-async def balance_handler(message: Message):
-    balance = get_balance(message.from_user.id)
-    await message.answer(f"💎 Sizning balansingiz: {balance}")
-
+# ---------- /give buyrug'i ----------
 
 @router.message(Command("give"))
 async def give_handler(message: Message):
-    if not message.reply_to_message:
-        await message.reply("❗️ Kimgadir reply qilib /give miqdor deb yozing.\nMasalan: /give 100")
-        return
-
     args = message.text.split()
     if len(args) != 2 or not args[1].isdigit():
         await message.reply("❗️ To'g'ri format: /give 100")
@@ -89,36 +83,48 @@ async def give_handler(message: Message):
         return
 
     sender = message.from_user
-    receiver = message.reply_to_message.from_user
-
-    if receiver.is_bot:
-        await message.reply("❗️ Botga xayriya qila olmaysiz.")
-        return
-
-    if sender.id == receiver.id:
-        await message.reply("❗️ O'zingizga o'zingiz xayriya qila olmaysiz.")
-        return
-
-    sender_balance = get_balance(sender.id)
-    if sender_balance < amount:
-        await message.reply(f"❗️ Balansingizda yetarli olmos yo'q. Balansingiz: {sender_balance}💎")
-        return
-
-    receiver_balance = get_balance(receiver.id)
-
-    set_balance(sender.id, sender_balance - amount)
-    set_balance(receiver.id, receiver_balance + amount)
-
     sender_name = sender.full_name
-    receiver_name = receiver.full_name
 
     text = (
-        f'<a href="tg://user?id={sender.id}">{sender_name}</a> '
-        f'💎{amount} '
-        f'<a href="tg://user?id={receiver.id}">{receiver_name}</a>-ga xayriya qildi!'
+        f'<a href="tg://user?id={sender.id}">{sender_name}</a> baham ko\'rish '
+        f'💎{amount} olmoslari!\n'
+        f'💎{amount} ta olish uchun bosing!'
     )
 
-    await message.answer(text)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Bosing", callback_data=f"claim:{amount}")]
+        ]
+    )
+
+    sent = await message.answer(text, reply_markup=keyboard)
+
+    active_giveaways[str(sent.message_id)] = {
+        "amount": amount,
+        "sender_id": sender.id,
+        "claimed": set(),
+    }
+
+
+@router.callback_query(F.data.startswith("claim:"))
+async def claim_handler(callback: CallbackQuery):
+    giveaway = active_giveaways.get(str(callback.message.message_id))
+
+    if not giveaway:
+        await callback.answer("❗️ Bu taklif muddati tugagan.", show_alert=True)
+        return
+
+    user_id = callback.from_user.id
+
+    if user_id in giveaway["claimed"]:
+        await callback.answer("❗️ Siz allaqachon olib bo'lgansiz!", show_alert=True)
+        return
+
+    amount = giveaway["amount"]
+    giveaway["claimed"].add(user_id)
+    add_balance(user_id, amount)
+
+    await callback.answer("💎 Sizning hisobingizga qo'shildi!", show_alert=True)
 
 
 # ---------- Render uchun web server (health check) ----------
